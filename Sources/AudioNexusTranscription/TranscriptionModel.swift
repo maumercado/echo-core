@@ -1,6 +1,18 @@
 import Foundation
 
 public struct TranscriptionModelDescriptor: Equatable, Hashable, Sendable {
+    /// How a model is stored on disk.
+    public enum Storage: Equatable, Hashable, Sendable {
+        /// A single file; `sha256` is the file's SHA-256.
+        case file
+        /// A directory (for example a Core ML `.mlmodelc` bundle);
+        /// `sha256` is the tree hash from
+        /// `TranscriptionModelStore.treeSHA256(of:)` and
+        /// `expectedByteCount` is the total size of all regular files.
+        case directory
+    }
+
+    public let storage: Storage
     public let identifier: String
     public let fileName: String
     public let downloadURL: URL?
@@ -12,7 +24,8 @@ public struct TranscriptionModelDescriptor: Equatable, Hashable, Sendable {
         fileName: String,
         downloadURL: URL? = nil,
         sha256: String,
-        expectedByteCount: Int64? = nil
+        expectedByteCount: Int64? = nil,
+        storage: Storage = .file
     ) throws {
         let normalizedChecksum = sha256.lowercased()
 
@@ -46,6 +59,7 @@ public struct TranscriptionModelDescriptor: Equatable, Hashable, Sendable {
             )
         }
 
+        self.storage = storage
         self.identifier = identifier
         self.fileName = fileName
         self.downloadURL = downloadURL
@@ -65,4 +79,5 @@ public enum TranscriptionModelError: Error, Equatable, Sendable {
     case unexpectedByteCount(expected: Int64, actual: Int64)
     case checksumMismatch(expected: String, actual: String)
     case fileOperationFailed(String)
+    case unsafeModelContent(String)
 }

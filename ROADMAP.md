@@ -30,12 +30,15 @@ record → transcribe → persist transcript → delete recording.
 
 ## 0.3 — Local transcription
 
-- [ ] Benchmark practical Whisper model sizes on supported devices.
+- [ ] Benchmark Parakeet TDT v3 (memory, latency, accuracy) on supported devices.
 - [x] Add model identity, checksum, download, and deletion management.
 - [x] Keep model files out of Git and out of the package binary.
 - [x] Expose transcription independently from capture.
-- [ ] Add the selected local Whisper engine behind `SpeechTranscribing`.
-- [ ] Verify English, Spanish, and Italian language detection.
+- [x] Add Parakeet TDT v3 (via FluidAudio) behind `SpeechTranscribing` in the
+      optional `AudioNexusParakeet` product.
+- [x] Support verified model directories (Core ML) in the model store.
+- [ ] Verify English, Spanish, and Italian transcription quality. Parakeet
+      reports no language, so `detectedLanguage` is optional.
 
 Completion means English, Spanish, and Italian meetings can be transcribed
 offline with measured memory usage and latency.

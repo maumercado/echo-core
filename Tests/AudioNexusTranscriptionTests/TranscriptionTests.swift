@@ -14,6 +14,17 @@ func automaticLanguageSelectionIncludesSupportedMeetingLanguages() {
 }
 
 @Test
+func transcriptionResultCanRepresentUnknownDetectedLanguage() {
+    let result = TranscriptionResult(
+        text: "hello",
+        detectedLanguage: nil,
+        segments: []
+    )
+
+    #expect(result.detectedLanguage == nil)
+}
+
+@Test
 func modelDescriptorRejectsDirectoryTraversal() {
     do {
         _ = try TranscriptionModelDescriptor(
