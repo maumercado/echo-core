@@ -106,6 +106,7 @@ func missingAudioFileThrowsAudioFileNotFound() async throws {
 func missingModelDirectoryThrowsModelUnavailable() async throws {
     let modelsURL = FileManager.default.temporaryDirectory
         .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        .appendingPathComponent(ParakeetModel.directoryName, isDirectory: true)
 
     await expectTranscriptionErrorMatching {
         if case .modelUnavailable = $0 { return true }
@@ -113,6 +114,44 @@ func missingModelDirectoryThrowsModelUnavailable() async throws {
     } operation: {
         _ = try await ParakeetTranscriber(modelsDirectoryURL: modelsURL)
     }
+}
+
+@Test
+func wronglyNamedModelDirectoryThrowsModelUnavailable() async throws {
+    let modelsURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("parakeet-renamed", isDirectory: true)
+
+    await expectTranscriptionErrorMatching {
+        if case let .modelUnavailable(message) = $0 {
+            return message.contains(ParakeetModel.directoryName)
+        }
+        return false
+    } operation: {
+        _ = try await ParakeetTranscriber(modelsDirectoryURL: modelsURL)
+    }
+}
+
+@Test
+func pinnedDescriptorMatchesFluidAudioLayout() throws {
+    let descriptor = try ParakeetModel.tdtV3Descriptor()
+
+    #expect(ParakeetModel.directoryName == "parakeet-tdt-0.6b-v3")
+    #expect(descriptor.fileName == ParakeetModel.directoryName)
+    #expect(descriptor.storage == .directory)
+    #expect(descriptor.sha256 == ParakeetModel.tdtV3TreeSHA256)
+    #expect(descriptor.expectedByteCount == ParakeetModel.tdtV3ByteCount)
+}
+
+@Test
+func segmentTimesAreRoundedToMilliseconds() {
+    let segments = ParakeetSegmenter.segments(
+        from: [
+            ParakeetWordTiming(word: "Hi.", startTime: 4.5600000000000005, endTime: 4.9),
+        ]
+    )
+
+    #expect(segments.first?.startTime == .milliseconds(4560))
+    #expect(segments.first?.endTime == .milliseconds(4900))
 }
 
 @Test
@@ -138,7 +177,7 @@ func transcribesGeneratedClipWhenModelsAreProvided() async throws {
         return
     }
 
-    let audioURL = try makeTemporaryWAV(duration: 1.0)
+    let audioURL = try makeSpokenWAV("Good morning everyone. Let's review the plan.")
     defer { try? FileManager.default.removeItem(at: audioURL) }
 
     let transcriber = try await ParakeetTranscriber(
@@ -149,6 +188,31 @@ func transcribesGeneratedClipWhenModelsAreProvided() async throws {
     )
 
     #expect(result.detectedLanguage == nil)
+    #expect(result.text.lowercased().contains("good morning"))
+    #expect(!result.segments.isEmpty)
+}
+
+/// Speaks `text` with macOS `say`, then converts it to 16 kHz mono PCM WAV.
+private func makeSpokenWAV(_ text: String) throws -> URL {
+    let base = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString)
+    let aiff = base.appendingPathExtension("aiff")
+    let wav = base.appendingPathExtension("wav")
+    try run("/usr/bin/say", ["-o", aiff.path, text])
+    try run("/usr/bin/afconvert", ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff.path, wav.path])
+    try? FileManager.default.removeItem(at: aiff)
+    return wav
+}
+
+private func run(_ tool: String, _ arguments: [String]) throws {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: tool)
+    process.arguments = arguments
+    try process.run()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else {
+        throw TranscriptionError.engineFailure("\(tool) exited with \(process.terminationStatus)")
+    }
 }
 
 private enum StubBehavior: Sendable {

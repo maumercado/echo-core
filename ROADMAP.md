@@ -30,7 +30,9 @@ record → transcribe → persist transcript → delete recording.
 
 ## 0.3 — Local transcription
 
-- [ ] Benchmark Parakeet TDT v3 (memory, latency, accuracy) on supported devices.
+- [x] Benchmark Parakeet TDT v3 on clean clips (M5 Pro: ~0.1 s per 10 s of
+      audio; English and Spanish exact, Italian one punctuation miss).
+- [ ] Benchmark on real meeting audio and on iPhone hardware.
 - [x] Add model identity, checksum, download, and deletion management.
 - [x] Keep model files out of Git and out of the package binary.
 - [x] Expose transcription independently from capture.

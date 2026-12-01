@@ -8,6 +8,12 @@ public actor ParakeetTranscriber: SpeechTranscribing {
     public init(modelsDirectoryURL: URL) async throws {
         ModelHub.offlineMode = true
 
+        guard modelsDirectoryURL.lastPathComponent == ParakeetModel.directoryName else {
+            throw TranscriptionError.modelUnavailable(
+                "Parakeet models must be in a folder named \(ParakeetModel.directoryName); got \(modelsDirectoryURL.lastPathComponent)."
+            )
+        }
+
         guard AsrModels.modelsExist(
             at: modelsDirectoryURL,
             version: .v3,
@@ -111,6 +117,12 @@ private actor FluidParakeetASREngine: ParakeetASREngine {
     }
 }
 
+/// Rounds engine timings to whole milliseconds, avoiding values such as
+/// 4.5600000000000005 s from floating-point frame math.
+private func milliseconds(_ seconds: TimeInterval) -> Duration {
+    .milliseconds(Int((max(seconds, 0) * 1000).rounded()))
+}
+
 enum ParakeetSegmenter {
     private static let maximumSegmentDuration: TimeInterval = 12
     private static let sentenceGap: TimeInterval = 0.8
@@ -131,8 +143,8 @@ enum ParakeetSegmenter {
             segments.append(
                 TranscriptionSegment(
                     text: currentWords.map(\.word).joined(separator: " "),
-                    startTime: .seconds(first.startTime),
-                    endTime: .seconds(last.endTime)
+                    startTime: milliseconds(first.startTime),
+                    endTime: milliseconds(max(last.endTime, first.startTime))
                 )
             )
             currentWords.removeAll(keepingCapacity: true)
