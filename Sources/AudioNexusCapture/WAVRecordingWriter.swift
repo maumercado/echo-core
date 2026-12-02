@@ -3,12 +3,18 @@ import Foundation
 
 public actor WAVRecordingWriter {
     public private(set) var state: AudioRecordingWriterState = .writing
+    /// `AudioFrame` chunks missing from the sequence, for example dropped by the
+    /// capture stream's bounded buffer. The WAV is shorter by that audio.
+    public private(set) var droppedFrameCount: UInt64 = 0
+    /// Number of separate places where the sequence skipped ahead.
+    public private(set) var gapCount: UInt64 = 0
 
     private let format: AudioPCMFormat
     private let partialURL: URL
     private let finalizedURL: URL
     private var fileHandle: FileHandle?
     private var frameCount: UInt64 = 0
+    private var nextSequenceNumber: UInt64?
 
     init(
         directoryURL: URL,
@@ -77,6 +83,7 @@ public actor WAVRecordingWriter {
         do {
             try fileHandle?.write(contentsOf: frame.pcmData)
             frameCount += UInt64(frame.frameCount)
+            recordSequence(of: frame)
         } catch {
             discardFile()
             throw AudioRecordingError.fileOperationFailed(
@@ -115,7 +122,9 @@ public actor WAVRecordingWriter {
             return RecordedAudioFile(
                 url: finalizedURL,
                 format: format,
-                frameCount: frameCount
+                frameCount: frameCount,
+                droppedFrameCount: droppedFrameCount,
+                gapCount: gapCount
             )
         } catch let error as AudioRecordingError {
             discardFile()
@@ -137,6 +146,21 @@ public actor WAVRecordingWriter {
         }
 
         discardFile()
+    }
+
+    /// Detects frames missing between consecutive appends. The first frame is
+    /// the baseline, because a writer may attach to a stream already running.
+    /// No silence is inserted: the file holds only the audio that arrived.
+    private func recordSequence(of frame: AudioFrame) {
+        if
+            let expected = nextSequenceNumber,
+            frame.sequenceNumber > expected
+        {
+            droppedFrameCount += frame.sequenceNumber - expected
+            gapCount += 1
+        }
+
+        nextSequenceNumber = frame.sequenceNumber + 1
     }
 
     private func discardFile() {

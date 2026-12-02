@@ -38,10 +38,7 @@ let package = Package(
             name: "AudioNexusCapture",
             dependencies: ["AudioNexusCore"]
         ),
-        .target(
-            name: "AudioNexusTranscription",
-            dependencies: ["AudioNexusCore"]
-        ),
+        .target(name: "AudioNexusTranscription"),
         .target(
             name: "AudioNexusParakeet",
             dependencies: [

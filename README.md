@@ -140,7 +140,17 @@ eventTask.cancel()
 
 The stream buffers the newest 64 events. If a consumer falls behind, older
 pending events—including frames—can be dropped. Move frame work off the event
-loop promptly.
+loop promptly. `WAVRecordingWriter` detects such drops from frame sequence
+numbers: `RecordedAudioFile.droppedFrameCount` and `gapCount` (also on the
+writer while recording) report them. No silence is inserted, so a recording
+with `hasGaps` is shorter than the real audio.
+
+`events()` has a single-consumer contract. Every call returns the same stream,
+so a second consumer would compete with the first for events. The stream does
+not finish on `stop()`; one consumer can span several start/stop cycles. It
+finishes when the service is released, after the service has stopped the
+engine, removed the tap and observers, and deactivated the audio session. Keep
+the service alive for as long as you consume its events.
 
 The capture state machine is:
 
@@ -148,19 +158,35 @@ The capture state machine is:
 idle --start--> starting
 starting --engine ready--> recording
 starting --failure--> idle
+starting --stop--> idle (start throws .cancelled)
 recording --stop--> stopping --teardown--> idle
+recording --engine stopped on its own--> idle (.failed(.engineStopped))
 recording --iOS interruption begins--> interrupted
 interrupted --stop--> stopping
 interrupted --resume succeeds--> recording
 interrupted --resume declined or fails--> idle
 ```
 
-`start` is valid only from `idle`; setup failure emits `.failed`, tears down,
-returns to `idle`, and throws. `stop` transitions `recording` or `interrupted`
-through `stopping` to `idle`; it is a no-op in other states. On iOS, an
-interruption pauses capture and resumes only when the system says it should.
-Route/configuration changes emit `.routeChanged`; the host decides how to
-respond.
+`start` is valid only from `idle`; setup failure (including a failed input-tap
+install) emits `.failed`, tears down, returns to `idle`, and throws. `stop`
+transitions `recording` or `interrupted` through `stopping` to `idle`. Calling
+`stop` while `start` waits on the microphone permission prompt cancels the
+start: the state returns to `idle` immediately and the pending `start` throws
+`AudioCaptureError.cancelled` once the prompt is answered, without starting the
+engine. `stop` is a no-op in `idle` and `stopping`.
+
+On iOS, an interruption pauses capture and resumes only when the system says it
+should. Interruption and route notifications reach the service through one
+ordered queue, so `began` and `ended` are always handled in the order the
+system posted them.
+
+Route changes emit `.routeChanged`. When an `AVAudioEngineConfigurationChange`
+arrives and the engine has stopped (for example the input device changed), the
+service does not rebuild the tap for the new input format. It tears down,
+emits `.failed(.engineStopped)` and returns to `idle`, and the host decides
+whether to call `start` again. A restart would also reset frame sequence
+numbers in the middle of a recording. A configuration change while the engine
+is still running only emits `.routeChanged`.
 
 ## Recording-to-transcription data flow
 

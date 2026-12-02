@@ -60,6 +60,47 @@ func cleanupRemovesOnlyStaleAudioNexusRecordings() async throws {
     #expect(FileManager.default.fileExists(atPath: unrelatedURL.path))
 }
 
+@Test
+func writerReportsSequenceGapsWithoutInsertingSilence() async throws {
+    let directoryURL = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+    let store = try TemporaryRecordingStore(directoryURL: directoryURL)
+    let writer = try await store.makeWriter()
+
+    // The first frame is a baseline, so starting at 5 is not a gap.
+    try await writer.append(makeFrame(sequenceNumber: 5, frameCount: 160))
+    try await writer.append(makeFrame(sequenceNumber: 6, frameCount: 160))
+    try await writer.append(makeFrame(sequenceNumber: 9, frameCount: 160))
+    try await writer.append(makeFrame(sequenceNumber: 10, frameCount: 160))
+    try await writer.append(makeFrame(sequenceNumber: 12, frameCount: 160))
+
+    #expect(await writer.droppedFrameCount == 3)
+    #expect(await writer.gapCount == 2)
+
+    let recording = try await writer.finalize()
+    #expect(recording.droppedFrameCount == 3)
+    #expect(recording.gapCount == 2)
+    #expect(recording.hasGaps)
+    #expect(recording.frameCount == 800)
+}
+
+@Test
+func contiguousFramesReportNoGaps() async throws {
+    let directoryURL = try makeTemporaryDirectory()
+    defer { try? FileManager.default.removeItem(at: directoryURL) }
+
+    let store = try TemporaryRecordingStore(directoryURL: directoryURL)
+    let writer = try await store.makeWriter()
+    try await writer.append(makeFrame(sequenceNumber: 0, frameCount: 160))
+    try await writer.append(makeFrame(sequenceNumber: 1, frameCount: 160))
+
+    let recording = try await writer.finalize()
+
+    #expect(recording.droppedFrameCount == 0)
+    #expect(!recording.hasGaps)
+}
+
 private func makeTemporaryDirectory() throws -> URL {
     let url = FileManager.default.temporaryDirectory
         .appendingPathComponent(UUID().uuidString, isDirectory: true)

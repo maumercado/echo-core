@@ -1,25 +1,68 @@
 import AudioNexusCore
-import AVFoundation
 import Foundation
 
+/// Captures microphone audio as ASR-ready PCM frames.
+///
+/// `events()` has a single-consumer contract; see its documentation. Releasing
+/// the service while it is recording stops the engine and finishes the stream.
 public actor MicrophoneCaptureService: AudioCapturing {
     public private(set) var state: AudioCaptureState = .idle
 
+    private let platform: any CapturePlatform
     private let eventStream: AsyncStream<AudioCaptureEvent>
     private let eventContinuation: AsyncStream<AudioCaptureEvent>.Continuation
-    private var audioEngine: AVAudioEngine?
-    private var hasInstalledTap = false
-    private var observerTokens: [NSObjectProtocol] = []
+    private let notificationContinuation: AsyncStream<CapturePlatformNotification>.Continuation
+
+    private var engine: (any CaptureEngine)?
+    /// Bumped by every start attempt and by `stop()` during `.starting`, so a
+    /// start that resumes after its permission await can tell it was cancelled.
+    private var startAttempt = 0
 
     public init() {
-        let stream = AsyncStream.makeStream(
+        self.init(platform: SystemCapturePlatform())
+    }
+
+    init(platform: any CapturePlatform) {
+        self.platform = platform
+
+        let events = AsyncStream.makeStream(
             of: AudioCaptureEvent.self,
             bufferingPolicy: .bufferingNewest(64)
         )
-        eventStream = stream.stream
-        eventContinuation = stream.continuation
+        eventStream = events.stream
+        eventContinuation = events.continuation
+
+        // Unbounded on purpose: interruption began/ended must never be dropped.
+        let notifications = AsyncStream.makeStream(
+            of: CapturePlatformNotification.self,
+            bufferingPolicy: .unbounded
+        )
+        notificationContinuation = notifications.continuation
+
+        // One long-lived consumer keeps platform notifications in arrival
+        // order. It holds the service weakly so releasing the service ends it.
+        let notificationStream = notifications.stream
+        Task { [weak self] in
+            for await notification in notificationStream {
+                await self?.handle(notification)
+            }
+        }
     }
 
+    isolated deinit {
+        engine?.stop()
+        platform.deactivateAudioSession()
+        notificationContinuation.finish()
+        eventContinuation.finish()
+    }
+
+    /// Returns the service's one event stream.
+    ///
+    /// Every call returns the same stream, so there is exactly one consumer;
+    /// a second consumer would compete with the first for events. The stream
+    /// finishes when the service is released, after the engine, tap and
+    /// observers are torn down. It does not finish on `stop()`, so one
+    /// consumer can span several start/stop cycles.
     public func events() -> AsyncStream<AudioCaptureEvent> {
         eventStream
     }
@@ -35,18 +78,32 @@ public actor MicrophoneCaptureService: AudioCapturing {
         }
 
         transition(to: .starting)
+        startAttempt += 1
+        let attempt = startAttempt
+
+        let isPermitted = await platform.requestMicrophonePermission()
+
+        // The actor is reentrant while the permission prompt is up, so
+        // `stop()` may have run. It already moved the state to `.idle`.
+        guard attempt == startAttempt else {
+            throw AudioCaptureError.cancelled
+        }
 
         do {
-            guard await requestMicrophonePermission() else {
+            guard isPermitted else {
                 throw AudioCaptureError.permissionDenied
             }
 
-            try configurePlatformAudioSession()
-            try startEngine(configuration: configuration)
+            try platform.configureAudioSession()
+            engine = try platform.startEngine(
+                configuration: configuration,
+                frames: eventContinuation,
+                notifications: notificationContinuation
+            )
             transition(to: .recording)
         } catch {
             tearDownEngine()
-            deactivatePlatformAudioSession()
+            platform.deactivateAudioSession()
             transition(to: .idle)
 
             let captureError = mapToCaptureError(error)
@@ -56,85 +113,27 @@ public actor MicrophoneCaptureService: AudioCapturing {
     }
 
     public func stop() async {
-        guard state == .recording || state == .interrupted else {
+        switch state {
+        case .starting:
+            // Cancel the pending start. Nothing is running yet, so go straight
+            // to idle; the suspended `start` sees the bumped attempt and throws.
+            startAttempt += 1
+            transition(to: .idle)
+
+        case .recording, .interrupted:
+            transition(to: .stopping)
+            tearDownEngine()
+            platform.deactivateAudioSession()
+            transition(to: .idle)
+
+        case .idle, .stopping:
             return
         }
-
-        transition(to: .stopping)
-        tearDownEngine()
-        deactivatePlatformAudioSession()
-        transition(to: .idle)
-    }
-
-    private func startEngine(
-        configuration: AudioCaptureConfiguration
-    ) throws {
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-
-        guard
-            inputFormat.channelCount > 0,
-            inputFormat.sampleRate > 0
-        else {
-            throw AudioCaptureError.unavailableInput
-        }
-
-        audioEngine = engine
-        let processor = try AudioBufferProcessor(
-            inputFormat: inputFormat,
-            outputFormat: configuration.outputFormat
-        )
-        let continuation = eventContinuation
-        let bufferSize = Self.bufferSize(
-            duration: configuration.bufferDuration,
-            sampleRate: inputFormat.sampleRate
-        )
-
-        inputNode.installTap(
-            onBus: 0,
-            bufferSize: bufferSize,
-            format: inputFormat
-        ) { buffer, _ in
-            do {
-                continuation.yield(.frame(try processor.process(buffer)))
-            } catch let error as AudioCaptureError {
-                continuation.yield(.failed(error))
-            } catch {
-                continuation.yield(
-                    .failed(.conversionFailed(error.localizedDescription))
-                )
-            }
-        }
-        hasInstalledTap = true
-
-        engine.prepare()
-
-        do {
-            try engine.start()
-        } catch {
-            throw AudioCaptureError.engineStartFailed(
-                error.localizedDescription
-            )
-        }
-
-        installObservers(for: engine)
     }
 
     private func tearDownEngine() {
-        removeObservers()
-
-        guard let audioEngine else {
-            return
-        }
-
-        if hasInstalledTap {
-            audioEngine.inputNode.removeTap(onBus: 0)
-            hasInstalledTap = false
-        }
-
-        audioEngine.stop()
-        self.audioEngine = nil
+        engine?.stop()
+        engine = nil
     }
 
     private func transition(to newState: AudioCaptureState) {
@@ -142,83 +141,34 @@ public actor MicrophoneCaptureService: AudioCapturing {
         eventContinuation.yield(.stateChanged(newState))
     }
 
-    private func installObservers(for engine: AVAudioEngine) {
-        let notificationCenter = NotificationCenter.default
-        let continuation = eventContinuation
+    private func handle(_ notification: CapturePlatformNotification) {
+        switch notification {
+        case .routeChanged:
+            eventContinuation.yield(.routeChanged)
 
-        observerTokens.append(
-            notificationCenter.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { _ in
-                continuation.yield(.routeChanged)
-            }
-        )
+        case .engineConfigurationChanged:
+            eventContinuation.yield(.routeChanged)
+            handleEngineConfigurationChange()
 
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-
-        observerTokens.append(
-            notificationCenter.addObserver(
-                forName: AVAudioSession.routeChangeNotification,
-                object: session,
-                queue: nil
-            ) { _ in
-                continuation.yield(.routeChanged)
-            }
-        )
-
-        observerTokens.append(
-            notificationCenter.addObserver(
-                forName: AVAudioSession.interruptionNotification,
-                object: session,
-                queue: nil
-            ) { [weak self] notification in
-                guard
-                    let rawType = notification.userInfo?[
-                        AVAudioSessionInterruptionTypeKey
-                    ] as? UInt,
-                    let interruptionType = AVAudioSession.InterruptionType(
-                        rawValue: rawType
-                    )
-                else {
-                    return
-                }
-
-                let interruption: AudioCaptureInterruption
-
-                switch interruptionType {
-                case .began:
-                    interruption = .began
-                case .ended:
-                    let rawOptions = notification.userInfo?[
-                        AVAudioSessionInterruptionOptionKey
-                    ] as? UInt ?? 0
-                    let options = AVAudioSession.InterruptionOptions(
-                        rawValue: rawOptions
-                    )
-                    interruption = .ended(
-                        shouldResume: options.contains(.shouldResume)
-                    )
-                @unknown default:
-                    return
-                }
-
-                Task {
-                    await self?.handleInterruption(interruption)
-                }
-            }
-        )
-        #endif
+        case let .interruption(interruption):
+            handleInterruption(interruption)
+        }
     }
 
-    private func removeObservers() {
-        let notificationCenter = NotificationCenter.default
-        observerTokens.forEach {
-            notificationCenter.removeObserver($0)
+    /// AVAudioEngine stops itself when its configuration changes, for example
+    /// when the input device or its format changes. Rebuilding the tap for a
+    /// new input format mid-recording would also restart sequence numbers, so
+    /// the service ends the session instead and lets the host start again.
+    private func handleEngineConfigurationChange() {
+        // While interrupted the engine is paused on purpose.
+        guard state == .recording, engine?.isRunning == false else {
+            return
         }
-        observerTokens.removeAll()
+
+        tearDownEngine()
+        platform.deactivateAudioSession()
+        eventContinuation.yield(.failed(.engineStopped))
+        transition(to: .idle)
     }
 
     private func handleInterruption(
@@ -232,7 +182,7 @@ public actor MicrophoneCaptureService: AudioCapturing {
                 return
             }
 
-            audioEngine?.pause()
+            engine?.pause()
             transition(to: .interrupted)
 
         case let .ended(shouldResume):
@@ -242,77 +192,26 @@ public actor MicrophoneCaptureService: AudioCapturing {
 
             guard shouldResume else {
                 tearDownEngine()
-                deactivatePlatformAudioSession()
+                platform.deactivateAudioSession()
                 transition(to: .idle)
                 return
             }
 
             do {
-                try configurePlatformAudioSession()
-                guard let audioEngine else {
+                try platform.configureAudioSession()
+                guard let engine else {
                     throw AudioCaptureError.unavailableInput
                 }
-                try audioEngine.start()
+                try engine.resume()
                 transition(to: .recording)
             } catch {
                 let captureError = mapToCaptureError(error)
                 eventContinuation.yield(.failed(captureError))
                 tearDownEngine()
-                deactivatePlatformAudioSession()
+                platform.deactivateAudioSession()
                 transition(to: .idle)
             }
         }
-    }
-
-    private func requestMicrophonePermission() async -> Bool {
-        #if os(macOS)
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            return true
-        case .notDetermined:
-            return await AVCaptureDevice.requestAccess(for: .audio)
-        case .denied, .restricted:
-            return false
-        @unknown default:
-            return false
-        }
-        #elseif os(iOS)
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted:
-            return true
-        case .undetermined:
-            return await withCheckedContinuation { continuation in
-                AVAudioApplication.requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        case .denied:
-            return false
-        @unknown default:
-            return false
-        }
-        #endif
-    }
-
-    private func configurePlatformAudioSession() throws {
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .record,
-            mode: .measurement,
-            options: [.allowBluetoothHFP]
-        )
-        try session.setActive(true)
-        #endif
-    }
-
-    private func deactivatePlatformAudioSession() {
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(
-            false,
-            options: [.notifyOthersOnDeactivation]
-        )
-        #endif
     }
 
     private func mapToCaptureError(_ error: Error) -> AudioCaptureError {
@@ -321,21 +220,5 @@ public actor MicrophoneCaptureService: AudioCapturing {
         }
 
         return .engineStartFailed(error.localizedDescription)
-    }
-
-    private static func bufferSize(
-        duration: Duration,
-        sampleRate: Double
-    ) -> AVAudioFrameCount {
-        let components = duration.components
-        let seconds = Double(components.seconds)
-            + Double(components.attoseconds) / 1_000_000_000_000_000_000
-        let requestedFrames = ceil(seconds * sampleRate)
-        let clampedFrames = min(
-            max(requestedFrames, 1),
-            Double(AVAudioFrameCount.max)
-        )
-
-        return AVAudioFrameCount(clampedFrames)
     }
 }
