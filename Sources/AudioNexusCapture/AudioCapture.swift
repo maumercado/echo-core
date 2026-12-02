@@ -54,6 +54,10 @@ public enum AudioCaptureError: Error, Equatable, Sendable {
     case converterCreationFailed
     case conversionFailed(String)
     case engineStartFailed(String)
+    /// `stop()` was called while `start` was waiting for microphone permission.
+    case cancelled
+    /// The engine stopped on its own, for example after an input device change.
+    case engineStopped
 }
 
 public protocol AudioCapturing: Actor {
