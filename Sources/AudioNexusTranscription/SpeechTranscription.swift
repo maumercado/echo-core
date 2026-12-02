@@ -51,12 +51,12 @@ public struct TranscriptionSegment: Equatable, Sendable {
 
 public struct TranscriptionResult: Equatable, Sendable {
     public let text: String
-    public let detectedLanguage: TranscriptionLanguage
+    public let detectedLanguage: TranscriptionLanguage?
     public let segments: [TranscriptionSegment]
 
     public init(
         text: String,
-        detectedLanguage: TranscriptionLanguage,
+        detectedLanguage: TranscriptionLanguage?,
         segments: [TranscriptionSegment]
     ) {
         self.text = text

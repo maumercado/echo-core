@@ -6,7 +6,8 @@ transcription-ready PCM, safely stages temporary WAV recordings, defines a
 local-transcription boundary, and manages integrity-checked model files.
 
 The package is intentionally not a complete transcription or meeting-notes
-product. It does not currently include Whisper inference, RNNoise,
+product. It includes local Parakeet transcription through the optional
+`AudioNexusParakeet` product. It does not include Whisper inference, RNNoise,
 ScreenCaptureKit system-audio capture, speech synthesis, transcript storage, or
 application UI.
 
@@ -30,6 +31,8 @@ The products form one-way dependency layers:
 AudioNexusCore
     ↑              ↑
 AudioNexusCapture  AudioNexusTranscription
+                       ↑
+                   AudioNexusParakeet ──► FluidAudio (third-party)
 ```
 
 - **`AudioNexusCore`** — platform-neutral `AudioPCMFormat` and `AudioFrame`
@@ -39,11 +42,65 @@ AudioNexusCapture  AudioNexusTranscription
   format conversion, ordered frame events, interruption/route events, and
   temporary PCM WAV recording.
 - **`AudioNexusTranscription`** — language/request/result types,
-  `SpeechTranscribing`, and verified model storage. It provides no inference
-  implementation.
+  `SpeechTranscribing`, and verified model storage for single files and
+  model directories. It provides no inference implementation.
+- **`AudioNexusParakeet`** — `ParakeetTranscriber`, a `SpeechTranscribing`
+  implementation that runs NVIDIA Parakeet TDT v3 (int8, Core ML) through
+  [FluidAudio](https://github.com/FluidInference/FluidAudio), plus
+  `ParakeetModelProvisioner` for an explicit model download.
 
 Capture and transcription are separate products so a host links only what it
-uses. The package has no third-party dependencies.
+uses. `AudioNexusParakeet` is the only product with a third-party dependency
+(FluidAudio, `from: "0.18.5"`). Hosts that do not link it get no third-party
+code.
+
+## Parakeet transcription
+
+```swift
+import AudioNexusParakeet
+import AudioNexusTranscription
+
+let store = try TranscriptionModelStore()
+let parakeet = try ParakeetModel.tdtV3Descriptor()   // pinned tree hash + size
+
+// Explicit, host-initiated download into a staging folder (only network path).
+// Returns <staging>/parakeet-tdt-0.6b-v3.
+let staging = FileManager.default.temporaryDirectory.appending(path: "parakeet-staging")
+let downloaded = try await ParakeetModelProvisioner.downloadParakeetTDTv3Models(to: staging)
+
+// Verify against the pin and install atomically.
+let modelsURL = try await store.installModelDirectory(parakeet, from: downloaded)
+
+let transcriber = try await ParakeetTranscriber(modelsDirectoryURL: modelsURL)
+let result = try await transcriber.transcribe(
+    TranscriptionRequest(audioFileURL: recording.url)
+)
+```
+
+- `ParakeetTranscriber` sets FluidAudio's `ModelHub.offlineMode = true` and
+  never downloads anything. Missing models throw
+  `TranscriptionError.modelUnavailable`.
+- FluidAudio finds the models only in a folder named exactly
+  `parakeet-tdt-0.6b-v3` (`ParakeetModel.directoryName`). The pinned
+  descriptor installs under that name, and the transcriber rejects any other
+  folder name.
+- `ParakeetModel.tdtV3TreeSHA256` pins FluidAudio's int8 v3 download
+  (23 files, 483,257,242 bytes). Two separate downloads gave the same hash.
+  If FluidAudio publishes a new model revision, installation fails with
+  `checksumMismatch` until the pin is updated.
+- The first `ParakeetTranscriber` creation after an install compiles the Core
+  ML models for the Neural Engine. That took about 12 s on an M5 Pro, and
+  later loads take about 0.2 s. Warm the model once after installing it, and
+  show progress while it compiles.
+- Parakeet TDT v3 covers 25 European languages, including English, Spanish
+  and Italian. It does **not** report a detected language. Because of this,
+  `TranscriptionResult.detectedLanguage` is optional: a `.fixed` request
+  returns that language, and an automatic request returns `nil`.
+- Segments are grouped from word timings at sentence punctuation, at pauses
+  of 0.8 s or more, or after 12 s at most.
+- `ModelHub.offlineMode` is a process-wide FluidAudio setting. The
+  provisioner turns it off only for the duration of a download. Do not
+  download while a transcriber is being created.
 
 ## Capture API and lifecycle
 
@@ -161,6 +218,20 @@ try await store.cleanupRecordings(
 `TranscriptionModelDescriptor` requires a flat filename and a 64-digit SHA-256
 value; directory traversal and malformed checksums are rejected.
 
+**Directory models.** Core ML models are folders. For a descriptor with
+`storage: .directory`, `sha256` is a tree hash: SHA-256 over the sorted lines
+`<relative path>\0<file SHA-256>\n` of every regular file, with hidden files
+included. `expectedByteCount` is the total size. Symlinks, special files and
+paths that escape the root are rejected (`unsafeModelContent`). Use
+`installModelDirectory(_:from:)` to install one, and
+`TranscriptionModelStore.treeSHA256(of:)` to compute a pin.
+`downloadAndInstall` works for single files only.
+
+`installedModelURL(for:verifyIntegrity:useCachedValidation:)` re-hashes by
+default. With `useCachedValidation: true`, a model already verified by the same
+store instance is trusted while the path, size and modification time of every
+file are unchanged. This avoids re-hashing multi-GB models on each lookup.
+
 Installation copies into a random `.partial` file, optionally checks the exact
 byte count, always computes SHA-256 in streaming chunks, and publishes the
 destination filename only after validation. An already-installed model is
@@ -213,10 +284,12 @@ Sources/
   AudioNexusCore/             PCM format and frame values
   AudioNexusCapture/          capture, conversion, WAV writer/store
   AudioNexusTranscription/    contracts, descriptors, checksum/model store
+  AudioNexusParakeet/         Parakeet transcriber + model provisioner (FluidAudio)
 Tests/
   AudioNexusCoreTests/
   AudioNexusCaptureTests/
   AudioNexusTranscriptionTests/
+  AudioNexusParakeetTests/
 ROADMAP.md                    milestone status and deferred work
 ```
 
@@ -229,12 +302,41 @@ The test suite covers:
   signed-PCM conversion;
 - WAV header/finalization, duration, explicit removal, and stale-file cleanup;
 - supported language selection, model filename validation, a standard SHA-256
-  vector, verified install/find/remove, and checksum rejection.
+  vector, verified install/find/remove, and checksum rejection;
+- directory tree hashes (stable, order-independent, hidden files), directory
+  install/find/remove, tamper detection and repair, symlink rejection;
+- Parakeet segment grouping, error mapping, and missing-file and missing-model
+  errors. These use a fake engine, so no models or network are needed. An
+  opt-in integration test runs when `PARAKEET_MODELS_DIR` points to installed
+  models.
 
-This handoff was prepared in a Linux x86_64 environment with no Swift toolchain,
-Xcode, or Apple audio frameworks available. Consequently, the Swift suite was
-not run here. Run it in the current stable Xcode on supported macOS, then test
-from signed host apps on Apple Silicon Mac and physical iPhone hardware.
+```sh
+swift build --build-tests -j 1   # first build only; see note below
+swift test
+PARAKEET_MODELS_DIR=/path/to/models swift test --filter AudioNexusParakeetTests
+```
+
+Status (2026-11-25, macOS 27.3, Command Line Tools only): all suites pass,
+including the integration test against installed models.
+
+Measured on an Apple M5 Pro with Parakeet TDT v3 int8, using 10–11 s clips
+generated by macOS `say`:
+
+| Clip | Transcribe time | Result |
+|---|---|---|
+| English | 0.08–0.16 s | exact |
+| Spanish | 0.07–0.13 s | exact, accents correct |
+| Italian | 0.07–0.15 s | one "." became "," |
+
+Peak RSS was about 83 MB for the process. Model weights run on the Neural
+Engine. These are clean synthetic clips; real meeting audio with noise and
+crosstalk still needs measuring. With
+Command Line Tools and no Xcode, a fresh *parallel* build can fail with
+"plugin for module 'TestingMacros' not found". A single serial build
+(`-j 1`) fixes it, and incremental builds work afterward.
+
+Still outstanding: run the suite in current Xcode, then test from signed host
+apps on Apple Silicon Mac and physical iPhone hardware.
 Package tests alone cannot validate permission prompts, microphones, audio
 routes, or interruptions.
 
@@ -242,10 +344,11 @@ routes, or interruptions.
 
 Implemented now: PCM types, microphone capture and conversion, bounded event
 delivery, capture/interruption lifecycle, temporary WAV finalization/cleanup,
-transcription contracts, language types, and checksum-verified model file
-management.
+transcription contracts, language types, checksum-verified model files and
+directories, and Parakeet TDT v3 transcription (`AudioNexusParakeet`).
 
-Deferred: Whisper inference/model selection, measured multilingual detection,
+Deferred: speaker diarization, streaming transcription, accuracy and latency
+benchmarks for English/Spanish/Italian,
 RNNoise, ScreenCaptureKit application/system audio, text-to-speech, and physical
 device validation. `ROADMAP.md` is the source of truth for milestone status.
 
@@ -254,10 +357,10 @@ Concrete next steps:
 1. Build and run all tests with the current stable Xcode.
 2. Exercise repeated start/stop, denied permission, interruptions, route
    changes, and cleanup in signed macOS and iOS host apps on physical hardware.
-3. Benchmark candidate local Whisper engines/models on supported Apple Silicon
-   for memory, latency, accuracy, and English/Spanish/Italian detection.
-4. Implement the selected engine behind `SpeechTranscribing`, then add
-   fixture-based inference tests without coupling it to capture.
+3. Install Parakeet TDT v3, pin its tree hash, and run the opt-in
+   integration test.
+4. Benchmark Parakeet memory, latency and accuracy on English, Spanish and
+   Italian clips. Whisper stays the fallback if a language falls short.
 
 ## Companion application boundaries
 
